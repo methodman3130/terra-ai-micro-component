@@ -20,27 +20,76 @@ router = APIRouter(prefix="/benchmark", tags=["benchmark"])
 BASELINE_MODELS = ("RandomWalk", "SeasonalNaive")
 
 
-def _beats_all_baselines(found: list[dict]) -> list[str]:
-    """Candidates that beat every baseline AT THEIR OWN HORIZON, on MAE.
+def _beats_all_baselines(series_id: str, found: list[dict]) -> dict:
+    """Candidates that beat every baseline at their own horizon, on paired MAE.
 
-    Baselines must be matched within a horizon. Keying them by model name alone
-    would let a candidate at h=1 be judged against a baseline at h=3 — a longer,
-    harder task — and would manufacture false wins.
+    Baselines must be matched twice over, and both matchings are load-bearing.
+
+    Horizon: comparing a candidate at h=1 against a baseline at h=3 would judge
+    it against a longer, harder task and manufacture false wins.
+
+    Origin set: methods have different minimum training lengths, so they are not
+    scored at the same origins. AutoARIMA needs 96 usable observations where the
+    others need 60, and therefore scores 93 to 96 origins per series against
+    their 127 to 132. Differencing aggregate MAE across unequal origin sets is
+    not a comparison of the methods; it is partly a comparison of the periods
+    they happened to be scored on. Earlier versions of this function did exactly
+    that and understated AutoARIMA on 12 of 26 series-horizon cells.
+
+    The comparison is therefore recomputed from the retained per-origin records
+    on the target dates the two methods share.
     """
-    baselines: dict[int, list[dict]] = {}
-    for r in found:
-        if r["model"] in BASELINE_MODELS and r.get("mae") is not None:
-            baselines.setdefault(r["horizon"], []).append(r)
+    sql = """
+        SELECT c.model, c.horizon, b.model AS base_model,
+               count(*) AS n_common,
+               avg(abs(c.error)) AS mae_candidate,
+               avg(abs(b.error)) AS mae_base
+        FROM benchmark_origin c
+        JOIN benchmark_origin b
+          ON  b.protocol_id   = c.protocol_id
+          AND b.series_id     = c.series_id
+          AND b.horizon       = c.horizon
+          AND b.target_period = c.target_period
+        WHERE c.series_id = :sid
+          AND b.model IN ('RandomWalk', 'SeasonalNaive')
+          AND c.model <> b.model
+        GROUP BY c.model, c.horizon, b.model
+    """
+    try:
+        pairs = db.rows(sql, sid=series_id)
+    except Exception:
+        return {"winners": [], "detail": [],
+                "note": "per-origin records unavailable; paired comparison not computed"}
 
-    winners = []
-    for r in found:
-        if r["model"] in BASELINE_MODELS or r.get("mae") is None:
+    by_cand: dict[tuple, list[dict]] = {}
+    for r in pairs:
+        by_cand.setdefault((r["model"], r["horizon"]), []).append(r)
+
+    winners, detail = [], []
+    for (model, horizon), rows in sorted(by_cand.items()):
+        if model in BASELINE_MODELS:
             continue
-        peers = baselines.get(r["horizon"], [])
-        if peers and all(r["mae"] < b["mae"] for b in peers):
-            winners.append(f"{r['model']}@h{r['horizon']}")
-    return winners
-
+        beats = all(r["mae_candidate"] < r["mae_base"] for r in rows)
+        got_both = {r["base_model"] for r in rows} >= set(BASELINE_MODELS)
+        entry = {
+            "model": model,
+            "horizon": horizon,
+            "beats_all": bool(beats and got_both),
+            "against": {
+                r["base_model"]: {
+                    "n_common": r["n_common"],
+                    "skill": (None if not r["mae_base"]
+                              else 1 - r["mae_candidate"] / r["mae_base"]),
+                } for r in rows
+            },
+        }
+        detail.append(entry)
+        if entry["beats_all"]:
+            winners.append(f"{model}@h{horizon}")
+    return {"winners": winners, "detail": detail,
+            "note": "Paired on common target dates. Methods with different minimum "
+                    "training lengths are scored at different origins, so aggregate "
+                    "MAE is not comparable across them."}
 
 
 @router.get("/protocol")
@@ -87,7 +136,7 @@ def scores(series_id: str, horizon: int | None = Query(None)) -> dict:
     frequency = found[0]["frequency"]
     season_length = {"monthly": 12, "quarterly": 4}.get(frequency, 1)
 
-    beats_all = _beats_all_baselines(found)
+    beats_all = _beats_all_baselines(series_id, found)
 
     # Disagreement between engines scoring the same model is reportable.
     by_key: dict[tuple, set] = {}
@@ -105,7 +154,8 @@ def scores(series_id: str, horizon: int | None = Query(None)) -> dict:
                 "quantity. It does not by itself demonstrate superiority over both "
                 "out-of-sample naive forecasts; paired comparator errors remain necessary."
             ),
-            "beats_all_baselines_on_mae": beats_all,
+            "beats_all_baselines_on_mae": beats_all["winners"],
+            "paired_comparison": beats_all,
             "seasonal_naive_independent": seasonal_naive_is_independent(season_length),
             "cross_checked_models": cross_checked,
             "bias_sign": "e = forecast - actual; positive mean error indicates overforecasting.",
